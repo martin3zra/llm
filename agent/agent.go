@@ -47,6 +47,9 @@ type Request struct {
 	Model   string
 	Tools   []Tool
 	Limits  Limits // zero fields fall back to DefaultLimits
+	// CacheSystem asks the provider to cache tools and System on every
+	// round trip of the turn (llm.ChatRequest.CacheSystem).
+	CacheSystem bool
 }
 
 type EventKind string
@@ -110,7 +113,7 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 
 		for range lim.MaxIter {
 			events, err := p.StreamChat(ctx, llm.ChatRequest{
-				System: req.System, Messages: history, Tools: specs, Model: req.Model,
+				System: req.System, Messages: history, Tools: specs, Model: req.Model, CacheSystem: req.CacheSystem,
 			})
 			if err != nil {
 				send(Event{Kind: EventError, Err: err})

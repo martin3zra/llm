@@ -195,3 +195,15 @@ func TestToolSeesItsCallID(t *testing.T) {
 		t.Fatal("ToolUseID outside Run should be empty")
 	}
 }
+
+func TestRunPassesCacheSystem(t *testing.T) {
+	p := &scripted{turns: [][]llm.Event{
+		{{Kind: llm.EventToolCall, ToolUse: &llm.ToolUse{ID: "1", Name: "echo", Input: json.RawMessage(`{}`)}}, {Kind: llm.EventDone}},
+		{{Kind: llm.EventDelta, Text: "ok"}, {Kind: llm.EventDone}},
+	}}
+	for range Run(context.Background(), p, Request{System: "s", Tools: []Tool{echoTool{}}, CacheSystem: true}) {
+	}
+	if len(p.reqs) != 2 || !p.reqs[0].CacheSystem || !p.reqs[1].CacheSystem {
+		t.Fatalf("requests = %+v", p.reqs)
+	}
+}
