@@ -2,10 +2,12 @@ package openai
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 
 	sdk "github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 
 	"github.com/martin3zra/llm"
 )
@@ -189,6 +191,37 @@ func TestNormalizeError_InsufficientQuotaIsNoCredit(t *testing.T) {
 	got := normalizeError(&sdk.Error{StatusCode: http.StatusTooManyRequests, Code: "insufficient_quota",
 		Message: "You exceeded your current quota, please check your plan and billing details."})
 	if got.Kind != llm.KindNoCredit {
+		t.Errorf("kind = %q, want no_credit", got.Kind)
+	}
+}
+
+func TestNormalizeError_CreditBalanceExhaustedIsNoCredit(t *testing.T) {
+	got := normalizeError(&sdk.Error{StatusCode: http.StatusTooManyRequests, Type: "insufficient_quota", Code: "credit_balance_exhausted"})
+	if got.Kind != llm.KindNoCredit {
+		t.Errorf("kind = %q, want no_credit", got.Kind)
+	}
+}
+
+func TestNormalizeError_StreamErrorEvent(t *testing.T) {
+	cases := []struct {
+		data string
+		want llm.Kind
+	}{
+		{`{"error":{"message":"You have no credits remaining.","type":"insufficient_quota","param":null,"code":"credit_balance_exhausted"}}`, llm.KindNoCredit},
+		{`{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`, llm.KindRateLimit},
+		{`{"error":{"message":"The server had an error","type":"server_error","code":null}}`, llm.KindUnavailable},
+		{`not json`, llm.KindUnknown},
+	}
+	for _, c := range cases {
+		err := &ssestream.StreamError{Message: "received error while streaming: ...", Event: ssestream.Event{Data: []byte(c.data)}}
+		if got := normalizeError(fmt.Errorf("wrapped: %w", err)); got.Kind != c.want {
+			t.Errorf("%s: kind = %q, want %q", c.data, got.Kind, c.want)
+		}
+	}
+}
+
+func TestStreamError_CreditBalanceExhaustedIsNoCredit(t *testing.T) {
+	if got := streamError("credit_balance_exhausted", "You have no credits remaining."); got.Kind != llm.KindNoCredit {
 		t.Errorf("kind = %q, want no_credit", got.Kind)
 	}
 }

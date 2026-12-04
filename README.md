@@ -28,7 +28,8 @@ that loop. Every adapter is built from one user's own key (`anthropic.New`,
   `KindNoCredit`, `KindInvalidReq`, `KindUnavailable` and `KindUnknown`.
   `KindNoCredit` means the account is out of credit or quota (Anthropic's 402
   `billing_error` or "credit balance is too low", OpenAI's
-  `insufficient_quota`), so retrying won't help until credit is added. Show
+  `insufficient_quota` or `credit_balance_exhausted`, also when it arrives
+  mid-stream), so retrying won't help until credit is added. Show
   the `Kind` or `Message`, never the wrapped cause.
 
 Used by `cactus-agent` and `tallyo` as a sibling checkout, through a `replace`

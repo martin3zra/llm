@@ -13,6 +13,7 @@ import (
 	sdk "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/param"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 
 	"github.com/martin3zra/llm"
@@ -202,8 +203,8 @@ func normalizeError(err error) *llm.Error {
 	var apiErr *sdk.Error
 	if errors.As(err, &apiErr) {
 		// An account over its quota or out of credit is a 429 like
-		// throttling, told apart by its code.
-		if apiErr.Code == "insufficient_quota" {
+		// throttling, told apart by its code or type.
+		if isNoCredit(apiErr.Code, apiErr.Type) {
 			return llm.NewError(llm.KindNoCredit, "The OpenAI account is out of credit", err)
 		}
 		switch apiErr.StatusCode {
@@ -220,7 +221,34 @@ func normalizeError(err error) *llm.Error {
 		}
 		return llm.NewError(llm.KindUnavailable, "OpenAI API error", err)
 	}
+	// An error event in the stream, which the SDK reports with the event's
+	// raw data: {"error":{"type":...,"code":...,"message":...}}.
+	var sErr *ssestream.StreamError
+	if errors.As(err, &sErr) {
+		var body struct {
+			Error struct {
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(sErr.Event.Data, &body) == nil {
+			e := body.Error
+			code := e.Code
+			if isNoCredit(e.Code, e.Type) {
+				code = "insufficient_quota"
+			}
+			return streamError(code, e.Message)
+		}
+	}
 	return llm.NewError(llm.KindUnknown, err.Error(), err)
+}
+
+// isNoCredit: OpenAI marks an account out of quota or credit with type or
+// code insufficient_quota, and an empty prepaid balance with code
+// credit_balance_exhausted.
+func isNoCredit(code, typ string) bool {
+	return code == "insufficient_quota" || typ == "insufficient_quota" || code == "credit_balance_exhausted"
 }
 
 // streamError sorts a failure reported inside the stream, after the HTTP
@@ -230,7 +258,7 @@ func streamError(code, message string) *llm.Error {
 		message = "OpenAI failed to finish the response"
 	}
 	cause := errors.New(code + ": " + message)
-	if code == "insufficient_quota" {
+	if isNoCredit(code, "") {
 		return llm.NewError(llm.KindNoCredit, "The OpenAI account is out of credit", cause)
 	}
 	if code == "rate_limit_exceeded" {
