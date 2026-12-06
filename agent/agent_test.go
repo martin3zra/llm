@@ -207,3 +207,112 @@ func TestRunPassesCacheSystem(t *testing.T) {
 		t.Fatalf("requests = %+v", p.reqs)
 	}
 }
+
+// stoppable streams its events, then waits for ctx and ends the way the
+// adapters do on a stop: a stopped done with the usage so far.
+type stoppable struct {
+	turns [][]llm.Event // completed turns, then the one that waits
+	usage llm.Usage
+}
+
+func (s *stoppable) StreamChat(ctx context.Context, _ llm.ChatRequest) (<-chan llm.Event, error) {
+	evs := s.turns[0]
+	s.turns = s.turns[1:]
+	ch := make(chan llm.Event)
+	go func() {
+		defer close(ch)
+		for _, e := range evs {
+			ch <- e
+		}
+		if len(s.turns) > 0 {
+			return
+		}
+		<-ctx.Done()
+		u := s.usage
+		ch <- llm.Event{Kind: llm.EventDone, Stopped: true, Usage: &u}
+	}()
+	return ch, nil
+}
+
+func TestRunStoppedMidTextKeepsTheTextAndUsage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &stoppable{turns: [][]llm.Event{{{Kind: llm.EventDelta, Text: "Half "}, {Kind: llm.EventDelta, Text: "an answer"}}}, usage: llm.Usage{Input: 40, Output: 3}}
+	ch := Run(ctx, p, Request{History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}})
+	<-ch
+	<-ch
+	cancel()
+	evs := collect(ch)
+	last := evs[len(evs)-1]
+	if last.Kind != EventStopped {
+		t.Fatalf("last = %+v, want stopped", last)
+	}
+	if len(last.Messages) != 1 || last.Messages[0].Text != "Half an answer" || last.Messages[0].Role != llm.RoleAssistant {
+		t.Fatalf("messages = %+v", last.Messages)
+	}
+	if last.Usage != (llm.Usage{Input: 40, Output: 3}) {
+		t.Fatalf("usage = %+v", last.Usage)
+	}
+}
+
+func TestRunStoppedMidToolDropsTheCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &scripted{turns: [][]llm.Event{
+		{{Kind: llm.EventDelta, Text: "Checking."}, use("a"), done(100, 10)},
+		{use("b"), done(120, 5)},
+	}}
+	ch := Run(ctx, p, Request{History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}, Tools: []Tool{echoTool{delay: time.Minute}}})
+	var evs []Event
+	for e := range ch {
+		evs = append(evs, e)
+		if e.Kind == EventToolStart {
+			cancel()
+		}
+	}
+	last := evs[len(evs)-1]
+	if last.Kind != EventStopped {
+		t.Fatalf("last = %+v, want stopped", last)
+	}
+	// The text stays; the call that never finished is gone with its use.
+	if len(last.Messages) != 1 || last.Messages[0].Text != "Checking." {
+		t.Fatalf("messages = %+v", last.Messages)
+	}
+	if last.Usage != (llm.Usage{Input: 100, Output: 10}) {
+		t.Fatalf("usage = %+v", last.Usage)
+	}
+	if len(p.reqs) != 1 {
+		t.Fatalf("model called %d times after the stop, want 1 call in all", len(p.reqs))
+	}
+}
+
+func TestRunStoppedBetweenRoundsKeepsFinishedTools(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &scripted{turns: [][]llm.Event{{use("a"), done(100, 10)}, {done(1, 1)}}}
+	ch := Run(ctx, p, Request{History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}, Tools: []Tool{echoTool{}}})
+	var evs []Event
+	for e := range ch {
+		evs = append(evs, e)
+		if e.Kind == EventToolEnd {
+			cancel()
+		}
+	}
+	last := evs[len(evs)-1]
+	if last.Kind != EventStopped {
+		t.Fatalf("last = %+v, want stopped", last)
+	}
+	if len(last.Messages) != 2 || last.Messages[0].ToolUse == nil || last.Messages[1].ToolResult == nil {
+		t.Fatalf("messages = %+v, want the finished tool use and its result", last.Messages)
+	}
+	if len(p.reqs) != 1 {
+		t.Fatalf("model called %d times, want 1", len(p.reqs))
+	}
+}
+
+func TestRunErrorKeepsFinishedRounds(t *testing.T) {
+	boom := errors.New("boom")
+	p := &scripted{turns: [][]llm.Event{{use("a"), done(10, 1)}, {{Kind: llm.EventError, Err: boom}}}}
+	evs := collect(Run(context.Background(), p, Request{History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}, Tools: []Tool{echoTool{}}}))
+	last := evs[len(evs)-1]
+	if last.Kind != EventError || len(last.Messages) != 2 || last.Usage.Input != 10 {
+		t.Fatalf("last = %+v", last)
+	}
+}

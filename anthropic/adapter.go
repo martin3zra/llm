@@ -77,6 +77,13 @@ func (a *Adapter) stream(ctx context.Context, params sdk.MessageNewParams, out c
 			emitted = true
 		}
 	}
+	if ctx.Err() != nil {
+		// Stopped: report the usage the stream got to (input from
+		// message_start, output from the last message_delta) and drop any
+		// tool call, whose input may be cut short.
+		out <- llm.Event{Kind: llm.EventDone, Stopped: true, Usage: toUsage(acc.Usage)}
+		return true, nil
+	}
 	if err := stream.Err(); err != nil {
 		return emitted, err
 	}
@@ -94,13 +101,21 @@ func (a *Adapter) stream(ctx context.Context, params sdk.MessageNewParams, out c
 			},
 		}
 	}
-	out <- llm.Event{Kind: llm.EventDone, Usage: &llm.Usage{
-		Input:      int(acc.Usage.InputTokens),
-		Output:     int(acc.Usage.OutputTokens),
-		CacheWrite: int(acc.Usage.CacheCreationInputTokens),
-		CacheRead:  int(acc.Usage.CacheReadInputTokens),
-	}}
+	out <- llm.Event{Kind: llm.EventDone, Usage: toUsage(acc.Usage)}
 	return true, nil
+}
+
+// toUsage is nil when the stream was stopped before message_start.
+func toUsage(u sdk.Usage) *llm.Usage {
+	if u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheCreationInputTokens == 0 && u.CacheReadInputTokens == 0 {
+		return nil
+	}
+	return &llm.Usage{
+		Input:      int(u.InputTokens),
+		Output:     int(u.OutputTokens),
+		CacheWrite: int(u.CacheCreationInputTokens),
+		CacheRead:  int(u.CacheReadInputTokens),
+	}
 }
 
 // noForcedChoice holds the models that rejected a forced tool_choice.

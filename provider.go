@@ -80,6 +80,10 @@ type Event struct {
 	ToolUse *ToolUse // set on EventToolCall
 	Usage   *Usage   // set on EventDone when the provider reported it
 	Err     error    // set on EventError; normalized, see errors.go
+	// Stopped is set on EventDone when the stream ended because ctx was
+	// cancelled. Usage then holds what the provider reported before the
+	// stop (it may be nil), and no tool calls are sent for that turn.
+	Stopped bool
 }
 
 // ChatRequest is one turn of the tool-calling loop sent to a provider.
@@ -105,7 +109,10 @@ type ChatRequest struct {
 }
 
 // Provider streams a single model turn. Implementations must close the
-// returned channel after emitting a terminal EventDone or EventError.
+// returned channel after emitting a terminal EventDone or EventError. When
+// ctx is cancelled mid-stream they end with EventDone{Stopped: true} and the
+// usage reported so far, so a caller can still meter a stopped call.
+// Callers must keep reading until the channel is closed.
 type Provider interface {
 	StreamChat(ctx context.Context, req ChatRequest) (<-chan Event, error)
 }

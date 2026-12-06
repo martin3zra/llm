@@ -59,7 +59,8 @@ const (
 	EventToolStart EventKind = "tool_start" // ToolUse
 	EventToolEnd   EventKind = "tool_end"   // ToolUse, Result
 	EventDone      EventKind = "done"       // Messages, Usage
-	EventError     EventKind = "error"      // Err
+	EventStopped   EventKind = "stopped"    // Messages, Usage
+	EventError     EventKind = "error"      // Err, Messages, Usage
 )
 
 type Event struct {
@@ -68,7 +69,10 @@ type Event struct {
 	ToolUse *llm.ToolUse
 	Result  *Result
 	// Messages are the ones this turn appended after Request.History: the
-	// assistant's text, its tool uses and the tool results, in order.
+	// assistant's text, its tool uses and the tool results, in order. On
+	// stopped they end with the text streamed before the stop, and every
+	// tool use has its result (a call cut short is dropped). On error they
+	// are the rounds that completed before it.
 	Messages []llm.Message
 	Usage    llm.Usage // summed over every model round-trip in the turn
 	Err      error
@@ -77,8 +81,13 @@ type Event struct {
 // ErrTooManySteps means the model kept calling tools past Limits.MaxIter.
 var ErrTooManySteps = errors.New("agent: too many tool-calling steps")
 
-// Run executes one turn. The channel ends with exactly one done or error
-// event and is then closed. Cancelling ctx stops the turn.
+// Run executes one turn. The channel ends with exactly one done, stopped or
+// error event and is then closed.
+//
+// Cancelling ctx stops the turn: no further model calls or tools run, and
+// the last event is stopped, carrying what the turn produced so far and the
+// usage the provider reported up to the stop. That event is delivered even
+// though ctx is done, so keep reading until the channel is closed.
 func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 	out := make(chan Event)
 	go func() {
@@ -111,23 +120,48 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 		start := len(history)
 		var usage llm.Usage
 
+		// stop ends a stopped turn. partial is the text of the round trip
+		// the stop cut short.
+		stop := func(partial string) {
+			msgs := history[start:]
+			if partial != "" {
+				msgs = append(msgs, llm.Message{Role: llm.RoleAssistant, Text: partial})
+			}
+			deliver(out, Event{Kind: EventStopped, Messages: msgs, Usage: usage})
+		}
+		fail := func(err error) {
+			if ctx.Err() != nil {
+				stop("")
+				return
+			}
+			send(Event{Kind: EventError, Err: err, Messages: history[start:], Usage: usage})
+		}
+
 		for range lim.MaxIter {
+			if ctx.Err() != nil {
+				stop("")
+				return
+			}
 			events, err := p.StreamChat(ctx, llm.ChatRequest{
 				System: req.System, Messages: history, Tools: specs, Model: req.Model, CacheSystem: req.CacheSystem,
 			})
 			if err != nil {
-				send(Event{Kind: EventError, Err: err})
+				fail(err)
 				return
 			}
 
 			var text string
 			var calls []*llm.ToolUse
+			var streamErr error
+			stopped := false
+			// Read to the end even after a stop: the provider's last event
+			// carries the usage to meter, and it can't send it otherwise.
 			for ev := range events {
 				switch ev.Kind {
 				case llm.EventDelta:
 					text += ev.Text
-					if !send(Event{Kind: EventDelta, Text: ev.Text}) {
-						return
+					if !stopped && !send(Event{Kind: EventDelta, Text: ev.Text}) {
+						stopped = true
 					}
 				case llm.EventToolCall:
 					calls = append(calls, ev.ToolUse)
@@ -135,12 +169,19 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 					if ev.Usage != nil {
 						usage = usage.Add(*ev.Usage)
 					}
+					if ev.Stopped {
+						stopped = true
+					}
 				case llm.EventError:
-					send(Event{Kind: EventError, Err: ev.Err})
-					return
+					streamErr = ev.Err
 				}
 			}
-			if ctx.Err() != nil {
+			if stopped || ctx.Err() != nil {
+				stop(text)
+				return
+			}
+			if streamErr != nil {
+				fail(streamErr)
 				return
 			}
 
@@ -153,22 +194,44 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 			}
 
 			for _, call := range calls {
-				history = append(history, llm.Message{Role: llm.RoleAssistant, ToolUse: call})
 				if !send(Event{Kind: EventToolStart, ToolUse: call}) {
+					stop("")
 					return
 				}
 				res := callTool(ctx, byName[call.Name], call, lim.ToolTimeout)
-				history = append(history, llm.Message{Role: llm.RoleUser, ToolResult: &llm.ToolResult{
-					ToolUseID: call.ID, Content: res.Content, IsError: res.IsError,
-				}})
+				if ctx.Err() != nil {
+					// Cut short: drop the call, so every tool use in the
+					// history keeps its result.
+					stop("")
+					return
+				}
+				history = append(history,
+					llm.Message{Role: llm.RoleAssistant, ToolUse: call},
+					llm.Message{Role: llm.RoleUser, ToolResult: &llm.ToolResult{
+						ToolUseID: call.ID, Content: res.Content, IsError: res.IsError,
+					}})
 				if !send(Event{Kind: EventToolEnd, ToolUse: call, Result: &res}) {
+					stop("")
 					return
 				}
 			}
 		}
-		send(Event{Kind: EventError, Err: ErrTooManySteps})
+		fail(ErrTooManySteps)
 	}()
 	return out
+}
+
+// finalWait is how long a stopped event waits for a reader: ctx is already
+// done, and a caller that stopped reading must not keep the goroutine.
+const finalWait = 5 * time.Second
+
+func deliver(out chan<- Event, e Event) {
+	t := time.NewTimer(finalWait)
+	defer t.Stop()
+	select {
+	case out <- e:
+	case <-t.C:
+	}
 }
 
 type toolUseKey struct{}

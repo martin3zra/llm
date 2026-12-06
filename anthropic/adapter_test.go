@@ -1,11 +1,15 @@
 package anthropic
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 
 	"github.com/martin3zra/llm"
 )
@@ -198,5 +202,42 @@ func TestToAnthropicParams_MaxTokens(t *testing.T) {
 	}
 	if got := toAnthropicParams(llm.ChatRequest{Model: "m", MaxTokens: 1}).MaxTokens; got != 1 {
 		t.Errorf("max_tokens = %d, want 1", got)
+	}
+}
+
+func TestStreamChat_StoppedReportsUsageSoFar(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		for _, e := range []string{
+			`{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"claude","content":[],"usage":{"input_tokens":120,"output_tokens":1}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Half"}}`,
+		} {
+			var head struct{ Type string }
+			_ = json.Unmarshal([]byte(e), &head)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", head.Type, e)
+		}
+		fl.Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	a := New("sk-test", option.WithBaseURL(srv.URL), option.WithMaxRetries(0))
+	ch, err := a.StreamChat(ctx, llm.ChatRequest{Model: "claude", Messages: []llm.Message{{Role: llm.RoleUser, Text: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []llm.Event
+	for ev := range ch {
+		got = append(got, ev)
+		if ev.Kind == llm.EventDelta {
+			cancel()
+		}
+	}
+	last := got[len(got)-1]
+	if last.Kind != llm.EventDone || !last.Stopped || last.Usage == nil || last.Usage.Input != 120 {
+		t.Fatalf("last = %+v (usage %+v)", last, last.Usage)
 	}
 }

@@ -82,6 +82,12 @@ func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan l
 			}
 		}
 
+		if ctx.Err() != nil {
+			// Stopped. The Responses API reports usage only when a response
+			// completes, so a stopped one has none to give.
+			out <- llm.Event{Kind: llm.EventDone, Stopped: true, Usage: usage}
+			return
+		}
 		if err := stream.Err(); err != nil {
 			out <- llm.Event{Kind: llm.EventError, Err: normalizeError(err)}
 			return
