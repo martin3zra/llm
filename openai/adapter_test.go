@@ -1,12 +1,15 @@
 package openai
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
 
 	sdk "github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/ssestream"
 
 	"github.com/martin3zra/llm"
@@ -235,5 +238,46 @@ func TestToOpenAIParams_MaxTokens(t *testing.T) {
 	}
 	if got := toOpenAIParams(llm.ChatRequest{Model: "m", MaxTokens: 500}).MaxOutputTokens.Value; got != 500 {
 		t.Errorf("max_output_tokens = %d, want 500", got)
+	}
+}
+
+func TestToOpenAIInput_DocumentsGoBeforeTheText(t *testing.T) {
+	out := toOpenAIInput([]llm.Message{{
+		Role: llm.RoleUser,
+		Text: "list the rows",
+		Documents: []llm.Document{
+			{MediaType: llm.MediaPDF, Data: []byte("%PDF")},
+			{MediaType: llm.MediaJPEG, Data: []byte{0xff, 0xd8}, Name: "recibo.jpg"},
+		},
+	}})
+	m := marshalOne(t, out[0])
+	if m["role"] != "user" {
+		t.Errorf("role = %v, want user", m["role"])
+	}
+	content := m["content"].([]any)
+	if len(content) != 3 {
+		t.Fatalf("content = %v, want file, image, text", content)
+	}
+	file := content[0].(map[string]any)
+	if file["type"] != "input_file" || file["file_data"] != "data:application/pdf;base64,JVBERg==" || file["filename"] != "document.pdf" {
+		t.Errorf("file part = %+v", file)
+	}
+	img := content[1].(map[string]any)
+	if img["type"] != "input_image" || img["image_url"] != "data:image/jpeg;base64,/9g=" || img["detail"] != "high" {
+		t.Errorf("image part = %+v", img)
+	}
+	if text := content[2].(map[string]any); text["type"] != "input_text" || text["text"] != "list the rows" {
+		t.Errorf("text part = %+v", text)
+	}
+}
+
+func TestStreamChat_RefusesBadDocumentsWithoutACall(t *testing.T) {
+	_, err := New("key", option.WithBaseURL("http://127.0.0.1:1")).StreamChat(context.Background(), llm.ChatRequest{
+		Model:    "gpt-x",
+		Messages: []llm.Message{{Role: llm.RoleAssistant, Text: "x", Documents: []llm.Document{{MediaType: llm.MediaPDF, Data: []byte{1}}}}},
+	})
+	var e *llm.Error
+	if !errors.As(err, &e) || e.Kind != llm.KindInvalidReq {
+		t.Errorf("err = %v, want KindInvalidReq", err)
 	}
 }

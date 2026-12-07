@@ -11,6 +11,13 @@ that loop. Every adapter is built from one user's own key (`anthropic.New`,
 - `llm.Provider` streams one model turn: text deltas, tool calls, then done or
   an error.
 - `llm.ChatRequest.ToolChoice` forces a named tool, for structured extraction.
+- `llm.Message.Documents` sends files with a user turn: PDFs
+  (`llm.MediaPDF`) and images (JPEG, PNG, GIF, WebP), as raw bytes. Anthropic
+  gets `document`/`image` blocks, OpenAI `input_file`/`input_image` parts
+  (images at high detail), all placed before the turn's text. Pair it with
+  `ToolChoice` to get a table or fields back as structured output. A document
+  on any other turn, an empty one or another media type fails with
+  `KindInvalidReq` before any call (`llm.CheckDocuments`).
 - `llm.ChatRequest.CacheSystem` caches the tools and system prompt on
   Anthropic; OpenAI caches stable prefixes on its own.
 - `llm.ChatRequest.MaxTokens` caps the reply, for example 1 token to check

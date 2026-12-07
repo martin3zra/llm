@@ -4,6 +4,7 @@ package anthropic
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -36,6 +37,9 @@ func New(apiKey string, opts ...option.RequestOption) *Adapter {
 }
 
 func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan llm.Event, error) {
+	if err := llm.CheckDocuments(req.Messages); err != nil {
+		return nil, err
+	}
 	params := toAnthropicParams(req)
 	if req.ToolChoice != "" && forcedChoiceUnsupported(req.Model) {
 		params = withAutoToolChoice(params, req.ToolChoice)
@@ -200,10 +204,28 @@ func toAnthropicMessages(msgs []llm.Message) []sdk.MessageParam {
 		case m.Role == llm.RoleAssistant:
 			out = append(out, sdk.NewAssistantMessage(sdk.NewTextBlock(m.Text)))
 		default:
-			out = append(out, sdk.NewUserMessage(sdk.NewTextBlock(m.Text)))
+			blocks := make([]sdk.ContentBlockParamUnion, 0, len(m.Documents)+1)
+			for _, d := range m.Documents {
+				blocks = append(blocks, toAnthropicDocument(d))
+			}
+			out = append(out, sdk.NewUserMessage(append(blocks, sdk.NewTextBlock(m.Text))...))
 		}
 	}
 	return out
+}
+
+// toAnthropicDocument maps a PDF to a document block and an image to an
+// image block, both base64. llm.CheckDocuments has vetted the media type.
+func toAnthropicDocument(d llm.Document) sdk.ContentBlockParamUnion {
+	data := base64.StdEncoding.EncodeToString(d.Data)
+	if d.IsImage() {
+		return sdk.NewImageBlockBase64(d.MediaType, data)
+	}
+	block := sdk.NewDocumentBlock(sdk.Base64PDFSourceParam{Data: data})
+	if d.Name != "" {
+		block.OfDocument.Title = sdk.String(d.Name)
+	}
+	return block
 }
 
 func toAnthropicTools(specs []llm.ToolSpec) []sdk.ToolUnionParam {

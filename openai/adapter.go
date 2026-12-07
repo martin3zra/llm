@@ -6,6 +6,7 @@ package openai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -41,6 +42,9 @@ func New(apiKey string, opts ...option.RequestOption) *Adapter {
 }
 
 func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan llm.Event, error) {
+	if err := llm.CheckDocuments(req.Messages); err != nil {
+		return nil, err
+	}
 	params := toOpenAIParams(req)
 
 	stream := a.client.Responses.NewStreaming(ctx, params)
@@ -168,11 +172,41 @@ func toOpenAIInput(msgs []llm.Message) responses.ResponseInputParam {
 			out = append(out, responses.ResponseInputItemParamOfFunctionCall(string(m.ToolUse.Input), m.ToolUse.ID, m.ToolUse.Name))
 		case m.Role == llm.RoleAssistant:
 			out = append(out, responses.ResponseInputItemParamOfMessage(m.Text, responses.EasyInputMessageRoleAssistant))
+		case len(m.Documents) > 0:
+			parts := make(responses.ResponseInputMessageContentListParam, 0, len(m.Documents)+1)
+			for _, d := range m.Documents {
+				parts = append(parts, toOpenAIDocument(d))
+			}
+			parts = append(parts, responses.ResponseInputContentUnionParam{
+				OfInputText: &responses.ResponseInputTextParam{Text: m.Text},
+			})
+			out = append(out, responses.ResponseInputItemParamOfMessage(parts, responses.EasyInputMessageRoleUser))
 		default:
 			out = append(out, responses.ResponseInputItemParamOfMessage(m.Text, responses.EasyInputMessageRoleUser))
 		}
 	}
 	return out
+}
+
+// toOpenAIDocument maps a PDF to an input_file part and an image to an
+// input_image part, both as base64 data URLs. Images go at high detail:
+// they're read for exact figures. llm.CheckDocuments has vetted the type.
+func toOpenAIDocument(d llm.Document) responses.ResponseInputContentUnionParam {
+	url := "data:" + d.MediaType + ";base64," + base64.StdEncoding.EncodeToString(d.Data)
+	if d.IsImage() {
+		return responses.ResponseInputContentUnionParam{OfInputImage: &responses.ResponseInputImageParam{
+			ImageURL: sdk.String(url),
+			Detail:   responses.ResponseInputImageDetailHigh,
+		}}
+	}
+	name := d.Name
+	if name == "" {
+		name = "document.pdf"
+	}
+	return responses.ResponseInputContentUnionParam{OfInputFile: &responses.ResponseInputFileParam{
+		FileData: sdk.String(url),
+		Filename: sdk.String(name),
+	}}
 }
 
 func toOpenAITools(specs []llm.ToolSpec) []responses.ToolUnionParam {

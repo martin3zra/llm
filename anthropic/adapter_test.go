@@ -3,6 +3,7 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -239,5 +240,46 @@ func TestStreamChat_StoppedReportsUsageSoFar(t *testing.T) {
 	last := got[len(got)-1]
 	if last.Kind != llm.EventDone || !last.Stopped || last.Usage == nil || last.Usage.Input != 120 {
 		t.Fatalf("last = %+v (usage %+v)", last, last.Usage)
+	}
+}
+
+func TestToAnthropicMessages_DocumentsGoBeforeTheText(t *testing.T) {
+	out := toAnthropicMessages([]llm.Message{{
+		Role: llm.RoleUser,
+		Text: "list the rows",
+		Documents: []llm.Document{
+			{MediaType: llm.MediaPDF, Data: []byte("%PDF"), Name: "ventas.pdf"},
+			{MediaType: llm.MediaPNG, Data: []byte{0x89, 'P'}},
+		},
+	}})
+	m := marshalOne(t, out[0])
+	content := m["content"].([]any)
+	if len(content) != 3 {
+		t.Fatalf("content = %v, want document, image, text", content)
+	}
+	doc := content[0].(map[string]any)
+	src := doc["source"].(map[string]any)
+	if doc["type"] != "document" || doc["title"] != "ventas.pdf" ||
+		src["type"] != "base64" || src["media_type"] != "application/pdf" || src["data"] != "JVBERg==" {
+		t.Errorf("document block = %+v", doc)
+	}
+	img := content[1].(map[string]any)
+	src = img["source"].(map[string]any)
+	if img["type"] != "image" || src["media_type"] != "image/png" || src["data"] != "iVA=" {
+		t.Errorf("image block = %+v", img)
+	}
+	if text := content[2].(map[string]any); text["type"] != "text" || text["text"] != "list the rows" {
+		t.Errorf("text block = %+v", text)
+	}
+}
+
+func TestStreamChat_RefusesBadDocumentsWithoutACall(t *testing.T) {
+	_, err := New("key", option.WithBaseURL("http://127.0.0.1:1")).StreamChat(context.Background(), llm.ChatRequest{
+		Model:    "claude-x",
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "x", Documents: []llm.Document{{MediaType: "image/heic", Data: []byte{1}}}}},
+	})
+	var e *llm.Error
+	if !errors.As(err, &e) || e.Kind != llm.KindInvalidReq {
+		t.Errorf("err = %v, want KindInvalidReq", err)
 	}
 }

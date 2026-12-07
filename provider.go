@@ -8,6 +8,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 )
 
 type Role string
@@ -31,14 +32,71 @@ type ToolResult struct {
 	IsError   bool
 }
 
+// Media types a Document can have.
+const (
+	MediaPDF  = "application/pdf"
+	MediaJPEG = "image/jpeg"
+	MediaPNG  = "image/png"
+	MediaGIF  = "image/gif"
+	MediaWebP = "image/webp"
+)
+
+// Document is a file the model reads with a user turn: a PDF, or an image
+// such as a photo of a receipt. Data is the raw file, not base64; the
+// adapter encodes it. Name is optional; providers that take a file name get
+// it (OpenAI requires one for a PDF and gets "document.pdf" when it's empty).
+type Document struct {
+	MediaType string
+	Data      []byte
+	Name      string
+}
+
+// IsImage reports whether d is one of the image media types.
+func (d Document) IsImage() bool {
+	switch d.MediaType {
+	case MediaJPEG, MediaPNG, MediaGIF, MediaWebP:
+		return true
+	}
+	return false
+}
+
 // Message is one turn of conversation history. A single turn carries either
 // plain text, a tool use (assistant asked to call a tool), or a tool result
 // (the answer being fed back) — never more than one of these three.
+//
+// A user text turn may also carry Documents, which the model reads before
+// Text (providers read a question best after the files it's about).
+// Documents on any other turn are an invalid request.
 type Message struct {
 	Role       Role
 	Text       string
 	ToolUse    *ToolUse
 	ToolResult *ToolResult
+	Documents  []Document
+}
+
+// CheckDocuments returns a KindInvalidReq error when a message carries
+// documents on a turn other than a user text turn, or a document that is
+// empty or of a media type no adapter reads. Adapters call it before
+// sending, so a bad request fails without a network call.
+func CheckDocuments(msgs []Message) error {
+	for i, m := range msgs {
+		if len(m.Documents) == 0 {
+			continue
+		}
+		if m.Role == RoleAssistant || m.ToolUse != nil || m.ToolResult != nil {
+			return NewError(KindInvalidReq, fmt.Sprintf("message %d: documents go only on a user text turn", i), nil)
+		}
+		for _, d := range m.Documents {
+			if len(d.Data) == 0 {
+				return NewError(KindInvalidReq, fmt.Sprintf("message %d: document %q is empty", i, d.Name), nil)
+			}
+			if d.MediaType != MediaPDF && !d.IsImage() {
+				return NewError(KindInvalidReq, fmt.Sprintf("message %d: document %q has media type %q; send a PDF, JPEG, PNG, GIF or WebP", i, d.Name, d.MediaType), nil)
+			}
+		}
+	}
+	return nil
 }
 
 // ToolSpec describes one callable tool. InputSchema is a JSON Schema object,
