@@ -24,6 +24,14 @@ that loop. Every adapter is built from one user's own key (`anthropic.New`,
   that an account still has credit. OpenAI raises anything under 16 to 16.
 - `llm.Verifier` checks a key and a model without spending tokens, for when
   they're saved.
+- `llm.Transcriber` turns a recording into text (OpenAI's audio
+  transcriptions; the Anthropic adapter has none). `TranscribeRequest` takes
+  the audio as raw bytes with its media type (`llm.MediaWebM`, `MediaMP4`, …;
+  a `;codecs=` suffix is fine), a `Prompt`, and `Keywords` and several
+  `Languages` for models that take them (`gpt-transcribe`; others get one
+  language and no keywords). The `Transcript` carries `Usage` for models billed
+  by token or `Seconds` for those billed by time. An empty recording or
+  another media type fails with `KindInvalidReq` before any call.
 - `EventDone` carries the turn's `llm.Usage` (input, output, cache write and
   cache read tokens), for metering. When ctx is cancelled mid-stream it comes
   with `Stopped: true` and the usage reported up to the stop (Anthropic: input
