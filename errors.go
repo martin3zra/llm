@@ -16,7 +16,14 @@ const (
 	// KindNoCredit means the account behind the key is out of credit or
 	// quota. Waiting won't fix it; adding credit with the provider will.
 	KindNoCredit Kind = "no_credit"
-	KindUnknown  Kind = "unknown"
+	// KindRefused means the provider's safeguards declined the request. The
+	// answer so far is incomplete: drop it, and any tool call in it. Asking
+	// again, or going on in the same conversation, is usually declined too.
+	KindRefused Kind = "refused"
+	// KindTruncated means the answer reached its length limit. A provider
+	// reports it as Event.Truncated; agent.Run ends the turn with it.
+	KindTruncated Kind = "truncated"
+	KindUnknown   Kind = "unknown"
 )
 
 // Error wraps a provider-specific failure with a normalized Kind. Message is

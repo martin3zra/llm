@@ -18,8 +18,8 @@ that loop. Every adapter is built from one user's own key (`anthropic.New`,
   `ToolChoice` to get a table or fields back as structured output. A document
   on any other turn, an empty one or another media type fails with
   `KindInvalidReq` before any call (`llm.CheckDocuments`).
-- `llm.ChatRequest.CacheSystem` caches the tools and system prompt on
-  Anthropic; OpenAI caches stable prefixes on its own.
+- `llm.ChatRequest.CacheSystem` caches the tools, the system prompt and the
+  conversation so far on Anthropic; OpenAI caches stable prefixes on its own.
 - `llm.ChatRequest.MaxTokens` caps the reply, for example 1 token to check
   that an account still has credit. OpenAI raises anything under 16 to 16.
 - `llm.Verifier` checks a key and a model without spending tokens, for when
@@ -46,8 +46,13 @@ that loop. Every adapter is built from one user's own key (`anthropic.New`,
   `agent.EventStopped` with the text streamed so far and the usage up to the
   stop (a tool call cut short is dropped, so the history stays valid). An
   error event also carries the rounds that finished before it.
+  Out of steps (`Limits.MaxIter`), the model gets one more round trip only to
+  answer with what it found.
 - `llm.Error` sorts vendor failures into `KindAuth`, `KindRateLimit`,
   `KindNoCredit`, `KindInvalidReq`, `KindUnavailable` and `KindUnknown`.
+  `KindRefused` means the provider's safeguards declined: drop what streamed.
+  `KindTruncated` ends an `agent.Run` turn whose answer reached its length
+  limit; a provider reports it as `Event.Truncated` on `EventDone`.
   `KindNoCredit` means the account is out of credit or quota (Anthropic's 402
   `billing_error` or "credit balance is too low", OpenAI's
   `insufficient_quota` or `credit_balance_exhausted`, also when it arrives

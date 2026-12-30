@@ -147,7 +147,7 @@ func TestRunStopsAfterMaxIter(t *testing.T) {
 		History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}, Tools: []Tool{echoTool{}}, Limits: Limits{MaxIter: 2},
 	}))
 	last := evs[len(evs)-1]
-	if last.Kind != EventError || !errors.Is(last.Err, ErrTooManySteps) || len(p.reqs) != 2 {
+	if last.Kind != EventError || !errors.Is(last.Err, ErrTooManySteps) || len(p.reqs) != 3 {
 		t.Fatalf("last = %+v after %d requests", last, len(p.reqs))
 	}
 }
@@ -286,7 +286,8 @@ func TestRunStoppedMidToolDropsTheCall(t *testing.T) {
 
 func TestRunStoppedBetweenRoundsKeepsFinishedTools(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &scripted{turns: [][]llm.Event{{use("a"), done(100, 10)}, {done(1, 1)}}}
+	// The second round trip waits for the stop, which may land before it.
+	p := &stoppable{turns: [][]llm.Event{{use("a"), done(100, 10)}, {}}}
 	ch := Run(ctx, p, Request{History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}, Tools: []Tool{echoTool{}}})
 	var evs []Event
 	for e := range ch {
@@ -302,9 +303,6 @@ func TestRunStoppedBetweenRoundsKeepsFinishedTools(t *testing.T) {
 	if len(last.Messages) != 2 || last.Messages[0].ToolUse == nil || last.Messages[1].ToolResult == nil {
 		t.Fatalf("messages = %+v, want the finished tool use and its result", last.Messages)
 	}
-	if len(p.reqs) != 1 {
-		t.Fatalf("model called %d times, want 1", len(p.reqs))
-	}
 }
 
 func TestRunErrorKeepsFinishedRounds(t *testing.T) {
@@ -314,5 +312,49 @@ func TestRunErrorKeepsFinishedRounds(t *testing.T) {
 	last := evs[len(evs)-1]
 	if last.Kind != EventError || len(last.Messages) != 2 || last.Usage.Input != 10 {
 		t.Fatalf("last = %+v", last)
+	}
+}
+
+func TestRunTruncatedAnswerIsAnErrorWithItsText(t *testing.T) {
+	p := &scripted{turns: [][]llm.Event{
+		{use("a"), done(10, 1)},
+		{{Kind: llm.EventDelta, Text: "The list is"}, {Kind: llm.EventDone, Truncated: true, Usage: &llm.Usage{Input: 20, Output: 9}}},
+	}}
+	evs := collect(Run(context.Background(), p, Request{History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}, Tools: []Tool{echoTool{}}}))
+	last := evs[len(evs)-1]
+	if last.Kind != EventError || !errors.Is(last.Err, ErrTruncated) || last.Usage != (llm.Usage{Input: 30, Output: 10}) {
+		t.Fatalf("last = %+v", last)
+	}
+	if n := len(last.Messages); n != 3 || last.Messages[2].Text != "The list is" {
+		t.Fatalf("messages = %+v", last.Messages)
+	}
+}
+
+func TestRunErrorCountsItsUsage(t *testing.T) {
+	refused := llm.NewError(llm.KindRefused, "declined", nil)
+	p := &scripted{turns: [][]llm.Event{{use("a"), done(10, 1)}, {{Kind: llm.EventError, Err: refused, Usage: &llm.Usage{Input: 5}}}}}
+	evs := collect(Run(context.Background(), p, Request{History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}, Tools: []Tool{echoTool{}}}))
+	if last := evs[len(evs)-1]; !errors.Is(last.Err, refused) || last.Usage.Input != 15 {
+		t.Fatalf("last = %+v", last)
+	}
+}
+
+// Out of steps, the turn still ends in an answer from what it found.
+func TestRunAnswersAfterItsLastStep(t *testing.T) {
+	p := &scripted{turns: [][]llm.Event{{use("a"), done(10, 1)}, {use("b"), done(10, 1)}, {{Kind: llm.EventDelta, Text: "It was 3."}, done(10, 1)}}}
+	evs := collect(Run(context.Background(), p, Request{
+		History: []llm.Message{{Role: llm.RoleUser, Text: "x"}}, Tools: []Tool{echoTool{}}, Limits: Limits{MaxIter: 2},
+	}))
+	last := evs[len(evs)-1]
+	if last.Kind != EventDone || len(p.reqs) != 3 || last.Messages[len(last.Messages)-1].Text != "It was 3." {
+		t.Fatalf("last = %+v after %d calls", last, len(p.reqs))
+	}
+	for _, m := range last.Messages {
+		if m.Text == lastStep {
+			t.Error("the last step's note was kept as part of the turn")
+		}
+	}
+	if asked := p.reqs[2].Messages; asked[len(asked)-1].Text != lastStep || len(p.reqs[2].Tools) == 0 {
+		t.Errorf("the last request asks %+v", asked[len(asked)-1])
 	}
 }

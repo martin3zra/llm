@@ -138,6 +138,10 @@ type Event struct {
 	ToolUse *ToolUse // set on EventToolCall
 	Usage   *Usage   // set on EventDone, and on an EventError after output began, when the provider reported it
 	Err     error    // set on EventError; normalized, see errors.go
+	// Truncated is set on EventDone when the answer reached its length limit
+	// (ChatRequest.MaxTokens or the model's own). Tool calls are dropped
+	// then: their input may be cut short.
+	Truncated bool
 	// Stopped is set on EventDone when the stream ended because ctx was
 	// cancelled. Usage then holds what the provider reported before the
 	// stop (it may be nil), and no tool calls are sent for that turn.
@@ -155,11 +159,12 @@ type ChatRequest struct {
 	// the tool's input is the result. Empty leaves the choice to the model.
 	// It must name one of Tools.
 	ToolChoice string
-	// CacheSystem asks the provider to cache the prompt through System
-	// (tools and system prompt), for callers that resend a large, unchanged
-	// System across several requests. Providers that cache prefixes on their
-	// own (OpenAI) ignore it; prompts below the provider's minimum aren't
-	// cached either way.
+	// CacheSystem asks the provider to cache the prompt: tools and System on
+	// their own, for callers that resend a large, unchanged System, and the
+	// conversation so far, so the next step of a tool loop or the next
+	// question reads it back instead of paying for it again. Providers that
+	// cache prefixes on their own (OpenAI) ignore it; prompts below the
+	// provider's minimum aren't cached either way.
 	CacheSystem bool
 	// MaxTokens caps the reply's length. Zero keeps the adapter's default.
 	// Providers with a higher minimum (OpenAI's is 16) raise it to theirs.

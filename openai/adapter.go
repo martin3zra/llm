@@ -56,11 +56,17 @@ func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan l
 
 		var calls []llm.ToolUse
 		var usage *llm.Usage
+		truncated := false
 		for stream.Next() {
 			ev := stream.Current()
 			switch ev.Type {
 			case "response.output_text.delta":
 				if d := ev.AsResponseOutputTextDelta().Delta; d != "" {
+					out <- llm.Event{Kind: llm.EventDelta, Text: d}
+				}
+			case "response.refusal.delta":
+				// The model declining in its own words, apart from its text.
+				if d := ev.AsResponseRefusalDelta().Delta; d != "" {
 					out <- llm.Event{Kind: llm.EventDelta, Text: d}
 				}
 			case "response.output_item.done":
@@ -72,9 +78,14 @@ func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan l
 					})
 				}
 			case "response.completed", "response.incomplete":
-				// An incomplete response (output token cap, content filter)
-				// still ends the turn normally, as a truncated answer.
 				usage = toUsage(ev.Response.Usage)
+				switch ev.Response.IncompleteDetails.Reason {
+				case "content_filter":
+					out <- llm.Event{Kind: llm.EventError, Err: llm.NewError(llm.KindRefused, "OpenAI declined this request", nil), Usage: usage}
+					return
+				case "max_output_tokens":
+					truncated = true
+				}
 			case "response.failed":
 				r := ev.AsResponseFailed().Response
 				out <- llm.Event{Kind: llm.EventError, Err: streamError(string(r.Error.Code), r.Error.Message), Usage: toUsage(r.Usage)}
@@ -97,10 +108,13 @@ func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan l
 			return
 		}
 
+		if truncated {
+			calls = nil
+		}
 		for i := range calls {
 			out <- llm.Event{Kind: llm.EventToolCall, ToolUse: &calls[i]}
 		}
-		out <- llm.Event{Kind: llm.EventDone, Usage: usage}
+		out <- llm.Event{Kind: llm.EventDone, Truncated: truncated, Usage: usage}
 	}()
 
 	return out, nil

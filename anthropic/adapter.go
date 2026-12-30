@@ -93,6 +93,19 @@ func (a *Adapter) stream(ctx context.Context, params sdk.MessageNewParams, out c
 		return emitted, toUsage(acc.Usage), err
 	}
 
+	switch acc.StopReason {
+	case sdk.StopReasonRefusal:
+		// A normal 200 with no content, or part of one.
+		msg := "Claude declined this request"
+		if c := acc.StopDetails.Category; c != "" {
+			msg += " (" + string(c) + ")"
+		}
+		return emitted, toUsage(acc.Usage), llm.NewError(llm.KindRefused, msg, nil)
+	case sdk.StopReasonMaxTokens, sdk.StopReasonModelContextWindowExceeded:
+		out <- llm.Event{Kind: llm.EventDone, Truncated: true, Usage: toUsage(acc.Usage)}
+		return true, nil, nil
+	}
+
 	for _, block := range acc.Content {
 		if block.Type != "tool_use" {
 			continue
@@ -170,8 +183,36 @@ func toAnthropicParams(req llm.ChatRequest) sdk.MessageNewParams {
 		// A breakpoint on the system block caches tools and system together:
 		// the API renders tools first.
 		params.System[0].CacheControl = sdk.NewCacheControlEphemeralParam()
+		cacheConversation(req.Messages, params.Messages)
 	}
 	return params
+}
+
+// cacheConversation puts a breakpoint on the last message, which the next
+// request reads back, and one on the last question. The API looks for an
+// earlier entry only a few blocks behind a breakpoint, so after a step with
+// many tool calls the question's own still finds everything before it.
+// msgs and params hold the same messages, one to one.
+func cacheConversation(msgs []llm.Message, params []sdk.MessageParam) {
+	last := len(params) - 1
+	mark := func(i int) {
+		content := params[i].Content
+		if cc := content[len(content)-1].GetCacheControl(); cc != nil {
+			*cc = sdk.NewCacheControlEphemeralParam()
+		}
+	}
+	for i := last; i >= 0; i-- {
+		if m := msgs[i]; m.Role == llm.RoleUser && m.ToolResult == nil {
+			mark(i)
+			if i == last {
+				return
+			}
+			break
+		}
+	}
+	if last >= 0 {
+		mark(last)
+	}
 }
 
 // Verify looks up model: free, no tokens. It fails with 401/403 for a bad or
@@ -256,6 +297,10 @@ func toAnthropicTools(specs []llm.ToolSpec) []sdk.ToolUnionParam {
 }
 
 func normalizeError(err error) *llm.Error {
+	var own *llm.Error
+	if errors.As(err, &own) {
+		return own
+	}
 	var apiErr *sdk.Error
 	if errors.As(err, &apiErr) {
 		var body struct {

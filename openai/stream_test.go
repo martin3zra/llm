@@ -172,3 +172,26 @@ func TestStreamChat_FailedResponseKeepsItsUsage(t *testing.T) {
 		t.Fatalf("last event = %+v, want an error with 50 in and 7 out", last)
 	}
 }
+
+func TestStreamChat_RefusalReachesTheCaller(t *testing.T) {
+	got := streamFrom(t,
+		`{"type":"response.refusal.delta","sequence_number":1,"delta":"I can't help with that."}`,
+		`{"type":"response.completed","sequence_number":2,"response":{"id":"r","status":"completed","usage":{"input_tokens":5,"output_tokens":6,"total_tokens":11}}}`,
+	)
+	if len(got) != 2 || got[0].Text != "I can't help with that." || got[1].Kind != llm.EventDone {
+		t.Fatalf("events = %+v", got)
+	}
+	got = streamFrom(t,
+		`{"type":"response.incomplete","sequence_number":1,"response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":5,"output_tokens":6,"total_tokens":11}}}`,
+	)
+	last := got[len(got)-1]
+	if e, ok := last.Err.(*llm.Error); !ok || e.Kind != llm.KindRefused || last.Usage == nil {
+		t.Fatalf("last = %+v, want a refusal with its usage", last)
+	}
+	got = streamFrom(t,
+		`{"type":"response.incomplete","sequence_number":1,"response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":5,"output_tokens":6,"total_tokens":11}}}`,
+	)
+	if last := got[len(got)-1]; last.Kind != llm.EventDone || !last.Truncated {
+		t.Fatalf("last = %+v, want a truncated end", last)
+	}
+}

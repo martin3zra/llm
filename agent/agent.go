@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/martin3zra/llm"
@@ -34,7 +35,9 @@ type Result struct {
 }
 
 type Limits struct {
-	MaxIter     int           // model round-trips per turn
+	// MaxIter is the model round-trips that may call tools in a turn. A turn
+	// that uses them all gets one more, only to answer.
+	MaxIter     int
 	ToolTimeout time.Duration // per tool call
 }
 
@@ -78,7 +81,16 @@ type Event struct {
 	Err      error
 }
 
-// ErrTooManySteps means the model kept calling tools past Limits.MaxIter.
+// ErrTruncated ends a turn whose answer reached its length limit.
+// Event.Messages hold it as far as it got.
+var ErrTruncated = llm.NewError(llm.KindTruncated, "the answer reached its length limit", nil)
+
+// lastStep asks for the answer once Limits.MaxIter is used up. The model reads
+// it after its last results; it isn't part of Event.Messages.
+const lastStep = "You have used all the steps allowed for this question. Without calling any more tools, answer the user now, in their language, from the results you already have. If those aren't enough, say what you couldn't find out and suggest a narrower question."
+
+// ErrTooManySteps means the model kept calling tools past Limits.MaxIter, even
+// when asked to answer.
 var ErrTooManySteps = errors.New("agent: too many tool-calling steps")
 
 // Run executes one turn. The channel ends with exactly one done, stopped or
@@ -134,16 +146,20 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 				stop("")
 				return
 			}
-			send(Event{Kind: EventError, Err: err, Messages: history[start:], Usage: usage})
+			deliver(out, Event{Kind: EventError, Err: err, Messages: history[start:], Usage: usage})
 		}
 
-		for range lim.MaxIter {
+		for i := range lim.MaxIter + 1 {
 			if ctx.Err() != nil {
 				stop("")
 				return
 			}
+			messages, last := history, i == lim.MaxIter
+			if last {
+				messages = append(slices.Clip(history), llm.Message{Role: llm.RoleUser, Text: lastStep})
+			}
 			events, err := p.StreamChat(ctx, llm.ChatRequest{
-				System: req.System, Messages: history, Tools: specs, Model: req.Model, CacheSystem: req.CacheSystem,
+				System: req.System, Messages: messages, Tools: specs, Model: req.Model, CacheSystem: req.CacheSystem,
 			})
 			if err != nil {
 				fail(err)
@@ -153,7 +169,7 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 			var text string
 			var calls []*llm.ToolUse
 			var streamErr error
-			stopped := false
+			stopped, truncated := false, false
 			// Read to the end even after a stop: the provider's last event
 			// carries the usage to meter, and it can't send it otherwise.
 			for ev := range events {
@@ -169,11 +185,12 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 					if ev.Usage != nil {
 						usage = usage.Add(*ev.Usage)
 					}
-					if ev.Stopped {
-						stopped = true
-					}
+					stopped, truncated = stopped || ev.Stopped, ev.Truncated
 				case llm.EventError:
 					streamErr = ev.Err
+					if ev.Usage != nil {
+						usage = usage.Add(*ev.Usage)
+					}
 				}
 			}
 			if stopped || ctx.Err() != nil {
@@ -188,9 +205,16 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 			if text != "" {
 				history = append(history, llm.Message{Role: llm.RoleAssistant, Text: text})
 			}
-			if len(calls) == 0 {
-				send(Event{Kind: EventDone, Messages: history[start:], Usage: usage})
+			if truncated {
+				fail(ErrTruncated)
 				return
+			}
+			if len(calls) == 0 {
+				deliver(out, Event{Kind: EventDone, Messages: history[start:], Usage: usage})
+				return
+			}
+			if last {
+				break
 			}
 
 			for _, call := range calls {
@@ -221,7 +245,7 @@ func Run(ctx context.Context, p llm.Provider, req Request) <-chan Event {
 	return out
 }
 
-// finalWait is how long a stopped event waits for a reader: ctx is already
+// finalWait is how long the final event waits for a reader: ctx may already be
 // done, and a caller that stopped reading must not keep the goroutine.
 const finalWait = 5 * time.Second
 
