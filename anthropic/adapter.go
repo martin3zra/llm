@@ -48,16 +48,16 @@ func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan l
 	out := make(chan llm.Event)
 	go func() {
 		defer close(out)
-		emitted, err := a.stream(ctx, params, out)
+		emitted, usage, err := a.stream(ctx, params, out)
 		// Some models (Claude Sonnet/Opus 5.5) reject a forced tool_choice.
 		// The rejection comes before any output, so retry once letting the
 		// model choose, told to call the named tool, and remember the model.
 		if err != nil && !emitted && req.ToolChoice != "" && rejectsForcedChoice(err) {
 			noForcedChoice.Store(req.Model, true)
-			emitted, err = a.stream(ctx, withAutoToolChoice(params, req.ToolChoice), out)
+			_, usage, err = a.stream(ctx, withAutoToolChoice(params, req.ToolChoice), out)
 		}
 		if err != nil {
-			out <- llm.Event{Kind: llm.EventError, Err: normalizeError(err)}
+			out <- llm.Event{Kind: llm.EventError, Err: normalizeError(err), Usage: usage}
 		}
 	}()
 
@@ -65,8 +65,9 @@ func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan l
 }
 
 // stream runs one Messages request and sends its events, except errors,
-// which it returns. emitted reports whether any event was sent.
-func (a *Adapter) stream(ctx context.Context, params sdk.MessageNewParams, out chan<- llm.Event) (emitted bool, err error) {
+// which it returns with the usage reported before them (nil when none).
+// emitted reports whether any event was sent.
+func (a *Adapter) stream(ctx context.Context, params sdk.MessageNewParams, out chan<- llm.Event) (emitted bool, usage *llm.Usage, err error) {
 	stream := a.client.Messages.NewStreaming(ctx, params)
 	defer stream.Close()
 
@@ -74,7 +75,7 @@ func (a *Adapter) stream(ctx context.Context, params sdk.MessageNewParams, out c
 	for stream.Next() {
 		event := stream.Current()
 		if err := acc.Accumulate(event); err != nil {
-			return emitted, err
+			return emitted, toUsage(acc.Usage), err
 		}
 		if event.Type == "content_block_delta" && event.Delta.Type == "text_delta" {
 			out <- llm.Event{Kind: llm.EventDelta, Text: event.Delta.Text}
@@ -86,10 +87,10 @@ func (a *Adapter) stream(ctx context.Context, params sdk.MessageNewParams, out c
 		// message_start, output from the last message_delta) and drop any
 		// tool call, whose input may be cut short.
 		out <- llm.Event{Kind: llm.EventDone, Stopped: true, Usage: toUsage(acc.Usage)}
-		return true, nil
+		return true, nil, nil
 	}
 	if err := stream.Err(); err != nil {
-		return emitted, err
+		return emitted, toUsage(acc.Usage), err
 	}
 
 	for _, block := range acc.Content {
@@ -106,7 +107,7 @@ func (a *Adapter) stream(ctx context.Context, params sdk.MessageNewParams, out c
 		}
 	}
 	out <- llm.Event{Kind: llm.EventDone, Usage: toUsage(acc.Usage)}
-	return true, nil
+	return true, nil, nil
 }
 
 // toUsage is nil when the stream was stopped before message_start.

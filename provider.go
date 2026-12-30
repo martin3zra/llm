@@ -136,7 +136,7 @@ type Event struct {
 	Kind    EventKind
 	Text    string   // set on EventDelta: an incremental chunk of assistant text
 	ToolUse *ToolUse // set on EventToolCall
-	Usage   *Usage   // set on EventDone when the provider reported it
+	Usage   *Usage   // set on EventDone, and on an EventError after output began, when the provider reported it
 	Err     error    // set on EventError; normalized, see errors.go
 	// Stopped is set on EventDone when the stream ended because ctx was
 	// cancelled. Usage then holds what the provider reported before the

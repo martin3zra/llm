@@ -76,8 +76,8 @@ func (a *Adapter) StreamChat(ctx context.Context, req llm.ChatRequest) (<-chan l
 				// still ends the turn normally, as a truncated answer.
 				usage = toUsage(ev.Response.Usage)
 			case "response.failed":
-				e := ev.AsResponseFailed().Response.Error
-				out <- llm.Event{Kind: llm.EventError, Err: streamError(string(e.Code), e.Message)}
+				r := ev.AsResponseFailed().Response
+				out <- llm.Event{Kind: llm.EventError, Err: streamError(string(r.Error.Code), r.Error.Message), Usage: toUsage(r.Usage)}
 				return
 			case "error":
 				e := ev.AsError()
@@ -110,11 +110,13 @@ func toUsage(u responses.ResponseUsage) *llm.Usage {
 	if u.TotalTokens == 0 {
 		return nil
 	}
-	cached := int(u.InputTokensDetails.CachedTokens)
+	// input_tokens includes both cache counts.
+	cached, written := int(u.InputTokensDetails.CachedTokens), int(u.InputTokensDetails.CacheWriteTokens)
 	return &llm.Usage{
-		Input:     int(u.InputTokens) - cached,
-		Output:    int(u.OutputTokens),
-		CacheRead: cached,
+		Input:      max(int(u.InputTokens)-cached-written, 0),
+		Output:     int(u.OutputTokens),
+		CacheWrite: written,
+		CacheRead:  cached,
 	}
 }
 

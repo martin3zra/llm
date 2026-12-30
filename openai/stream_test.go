@@ -148,3 +148,27 @@ func TestStreamChat_InsufficientQuotaIsNoCredit(t *testing.T) {
 		t.Fatalf("last event = %+v, want an error of KindNoCredit", last)
 	}
 }
+
+// Cache writes cost more than plain input, and input_tokens includes them.
+func TestStreamChat_CacheWritesAreCountedApart(t *testing.T) {
+	got := streamFrom(t,
+		`{"type":"response.completed","sequence_number":1,"response":{"id":"resp_1","status":"completed","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":200,"cache_write_tokens":700},"output_tokens":30,"total_tokens":1030}}}`,
+	)
+	last := got[len(got)-1]
+	if last.Usage == nil {
+		t.Fatalf("last event = %+v, want usage", last)
+	}
+	if want := (llm.Usage{Input: 100, Output: 30, CacheWrite: 700, CacheRead: 200}); *last.Usage != want {
+		t.Errorf("usage = %+v, want %+v", *last.Usage, want)
+	}
+}
+
+func TestStreamChat_FailedResponseKeepsItsUsage(t *testing.T) {
+	got := streamFrom(t,
+		`{"type":"response.failed","sequence_number":1,"response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":50,"output_tokens":7,"total_tokens":57}}}`,
+	)
+	last := got[len(got)-1]
+	if last.Kind != llm.EventError || last.Usage == nil || *last.Usage != (llm.Usage{Input: 50, Output: 7}) {
+		t.Fatalf("last event = %+v, want an error with 50 in and 7 out", last)
+	}
+}
